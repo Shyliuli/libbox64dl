@@ -36,9 +36,9 @@ Patches in `patch/` are applied in filename order to a temporary copy of the pin
 - int,float,double,pointer
 - call from C
 - the ability of generating C stub(not fully generator)
-## WIP
-- struct,union,array,enum
+- struct,union,array
 - function pointer(call)
+## WIP
 - function pointer(callback)
 - JIT support
 ## Goal
