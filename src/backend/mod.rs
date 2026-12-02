@@ -1,14 +1,14 @@
 pub mod ccodegen;
 pub mod exec;
 
-use abi_plan::{Allocation, CallPlan, Loc, Place, Register};
+use abi_plan::{Allocation, CallPlan, Loc, Place, Register, X64Register};
 
 fn align_down(x: u64, align: u64) -> u64 {
     x & !(align - 1)
 }
 
 fn is_xmm(r: Register) -> bool {
-    (r as u32) >= (Register::Xmm0 as u32)
+    r >= (X64Register::Xmm0 as u32)
 }
 
 // 我们将Call抽象为一个解释器

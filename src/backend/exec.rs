@@ -1,4 +1,4 @@
-use abi_plan::{CallPlan, Register};
+use abi_plan::{CallPlan, Register, X64Register};
 use std::ffi::c_void;
 
 use super::{CallBackend, align_down, is_xmm, lower_call};
@@ -17,16 +17,16 @@ struct ExecBackend {
 
 impl CallBackend for ExecBackend {
     fn alloc_stack(&mut self, size: u64) {
-        self.old_sp = unsafe { read_reg(self.emu, Register::Rsp) };
+        self.old_sp = unsafe { read_reg(self.emu, X64Register::Rsp.into()) };
         self.sp = align_down(self.old_sp - size, 16);
-        unsafe { write_reg(self.emu, Register::Rsp, self.sp) };
+        unsafe { write_reg(self.emu, X64Register::Rsp.into(), self.sp) };
     }
     fn restore_stack(&mut self) {
-        unsafe { write_reg(self.emu, Register::Rsp, self.old_sp) };
+        unsafe { write_reg(self.emu, X64Register::Rsp.into(), self.old_sp) };
     }
     fn setup_sret(&mut self) {
         assert!(!self.ret_val.is_null());
-        unsafe { write_reg(self.emu, Register::Rdi, self.ret_val as u64) };
+        unsafe { write_reg(self.emu, X64Register::Rdi.into(), self.ret_val as u64) };
     }
     fn arg_to_stack(&mut self, idx: usize, offset: usize, size: usize) {
         let dst = (self.sp as usize + offset) as *mut u8;

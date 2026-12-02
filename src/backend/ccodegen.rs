@@ -1,4 +1,4 @@
-use abi_plan::{CFunc, CallPlan, Register, abi_plan_gen};
+use abi_plan::{CFunc, CallPlan, Register, X64Register, abi_plan_gen};
 use anyhow::{Result, bail, ensure};
 use std::ffi::{CStr, c_char};
 use std::fmt::Write;
@@ -45,7 +45,7 @@ impl CallBackend for CCodegenBackend {
     }
     fn arg_to_reg(&mut self, idx: usize, reg: Register, byte_off: usize, size: usize) {
         if is_xmm(reg) {
-            let i = (reg as u32) - (Register::Xmm0 as u32);
+            let i = reg - (X64Register::Xmm0 as u32);
             writeln!(
                 self.func,
                 "box64_state.xmm[{i}].hi = 0;\n\
@@ -68,7 +68,7 @@ impl CallBackend for CCodegenBackend {
     }
     fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize) {
         if is_xmm(reg) {
-            let i = (reg as u32) - (Register::Xmm0 as u32);
+            let i = reg - (X64Register::Xmm0 as u32);
             writeln!(
                 self.func,
                 "memcpy((char*)&__ret + {byte_off}, &box64_state.xmm[{i}].lo, {size});"
