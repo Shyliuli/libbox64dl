@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "abi-plan"
 version = "0.1.0"
-source = "git+https://github.com/Shyliuli/abi-plan.git#b756252a574b775826350c716a4f034e50db7777"
+source = "git+https://github.com/Shyliuli/abi-plan.git#4fbd07a81329a0dc666d2fdf409dae5ee738bdd7"
 dependencies = [
  "anyhow",
 ]

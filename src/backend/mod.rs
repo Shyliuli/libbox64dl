@@ -1,7 +1,7 @@
 pub mod ccodegen;
 pub mod exec;
 
-use abi_plan::{Allocation, CallPlan, Place, Register};
+use abi_plan::{Allocation, CallPlan, Loc, Place, Register};
 
 fn align_down(x: u64, align: u64) -> u64 {
     x & !(align - 1)
@@ -34,33 +34,35 @@ trait CallBackend {
 // 抽象出来的call解释器
 fn lower_call<B: CallBackend>(plan: &CallPlan, args: &[Place], b: &mut B) {
     b.alloc_stack(plan.stack_size as u64);
-    if matches!(plan.ret.alloc, Allocation::Sret) {
+    if matches!(plan.ret.alloc, Allocation::Indirect(_)) {
         b.setup_sret();
     }
     for (i, p) in args.iter().enumerate() {
         match p.alloc {
             Allocation::Void => {}
-            Allocation::Stack { offset } => b.arg_to_stack(i, offset, p.size),
-            Allocation::Reg { regs, len } => {
-                assert!(p.size <= 8 * len as usize);
-                for k in 0..len as usize {
-                    b.arg_to_reg(i, regs[k], k * 8, (p.size - k * 8).min(8));
+            Allocation::Direct { pieces, len } => {
+                for piece in &pieces[..len as usize] {
+                    match piece.loc {
+                        Loc::Stack(offset) => b.arg_to_stack(i, offset, piece.size),
+                        Loc::Reg(reg) => b.arg_to_reg(i, reg, piece.offset, piece.size),
+                    }
                 }
             }
-            Allocation::Sret => unreachable!("args layout cannot be sret"),
+            Allocation::Indirect(_) => todo!("indirect arg"),
         }
     }
     b.call();
     b.restore_stack();
     match plan.ret.alloc {
-        Allocation::Void | Allocation::Sret => {}
-        Allocation::Reg { regs, len } => {
-            assert!(plan.ret.size <= 8 * len as usize);
-            for k in 0..len as usize {
-                b.ret_from_reg(regs[k], k * 8, (plan.ret.size - k * 8).min(8));
+        Allocation::Void | Allocation::Indirect(_) => {}
+        Allocation::Direct { pieces, len } => {
+            for piece in &pieces[..len as usize] {
+                match piece.loc {
+                    Loc::Reg(reg) => b.ret_from_reg(reg, piece.offset, piece.size),
+                    Loc::Stack(_) => unreachable!("return layout cannot be stack"),
+                }
             }
         }
-        Allocation::Stack { .. } => unreachable!("return layout cannot be stack"),
     }
 }
 
