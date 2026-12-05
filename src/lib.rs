@@ -1,5 +1,6 @@
 mod backend;
 mod capi;
+pub(crate) mod jitasm;
 
 pub use backend::ccodegen::gen_stub;
 pub use capi::Xmm;
@@ -11,7 +12,9 @@ use std::sync::OnceLock;
 use capi::bindings::*;
 
 fn thread_init() -> Result<()> {
-    if !unsafe { thread_get_emu_no_create() }.is_null() {
+    let existing = unsafe { thread_get_emu_no_create() };
+    if !existing.is_null() {
+        unsafe { capi::init_box64_state(existing) };
         return Ok(());
     }
 
@@ -50,6 +53,7 @@ fn thread_init() -> Result<()> {
     unsafe {
         refreshTLSData(emu);
         thread_set_emu(emu);
+        capi::init_box64_state(emu);
     }
     Ok(())
 }

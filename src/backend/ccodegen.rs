@@ -1,4 +1,4 @@
-use abi_plan::{CFunc, CallPlan, Register, X64Register, abi_plan_gen};
+use abi_plan::{ABI, CFunc, CallPlan, Register, X64Register, abi_plan_gen};
 use anyhow::{Result, bail, ensure};
 use std::ffi::{CStr, c_char};
 use std::fmt::Write;
@@ -12,6 +12,7 @@ use crate::capi::{free, malloc};
 // 假设有align_down等辅助函数在头文件定义，RSP等宏定义,u64等类型...
 // 我们假设有全局初始化的变量(通过sym) __func_name_sym
 // 其中:struct Box64State {
+//     emu: *mut x64emu_t,
 //     regs: *mut u64,
 //     xmm: *mut Xmm,
 // }
@@ -64,7 +65,12 @@ impl CallBackend for CCodegenBackend {
         }
     }
     fn call(&mut self) {
-        writeln!(self.func, "box64dl_call(__{}_sym);", self.func_name).expect("writeln error!");
+        writeln!(
+            self.func,
+            "box64dl_dynacall(box64_state.emu, (uintptr_t)__{}_sym, 0);",
+            self.func_name
+        )
+        .expect("writeln error!");
     }
     fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize) {
         if is_xmm(reg) {
@@ -88,7 +94,7 @@ impl CallBackend for CCodegenBackend {
 // 这个是C 代码生成器的入口
 pub fn gen_stub(args: CFunc, func_name: &str) -> Result<String> {
     let mut plan: CallPlan = unsafe { std::mem::zeroed() };
-    let status = abi_plan_gen(args, &mut plan);
+    let status = abi_plan_gen(ABI::X86_64Sysv, args, &mut plan);
     if status != 0 {
         bail!("abi_plan_gen failed with status {status}");
     }

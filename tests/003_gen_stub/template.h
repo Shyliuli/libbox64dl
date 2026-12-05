@@ -4,7 +4,7 @@
 
 typedef uint64_t u64;
 typedef struct { uint64_t lo, hi; } Xmm;
-typedef struct { uint64_t *regs; Xmm *xmm; } Box64State;
+typedef struct { void *emu; uint64_t *regs; Xmm *xmm; } Box64State;
 enum { RSP = 4, RDI = 7 };
 
 static inline u64 align_down(u64 x, u64 a) { return x & ~(a - 1); }
@@ -12,7 +12,8 @@ static inline u64 align_down(u64 x, u64 a) { return x & ~(a - 1); }
 int box64dl_init(void);
 void *box64dl_dlopen(const char *path, int flags);
 void *box64dl_sym(void *handle, const char *name);
-int box64dl_call(void *func);
+void box64dl_dynacall(void *emu, uintptr_t addr, int no_alt);
+void *box64dl_get_thread_emu(void);
 uint64_t *box64dl_get_thread_reg(void);
 Xmm *box64dl_get_thread_reg_xmm(void);
 
@@ -27,6 +28,7 @@ static void stub_init(void) {
     __add_sym = box64dl_sym(h, "add");
     __twice_sym = box64dl_sym(h, "twice");
     if (!__add_sym || !__twice_sym) FAIL("box64dl_sym failed\n");
+    box64_state.emu = box64dl_get_thread_emu();
     box64_state.regs = box64dl_get_thread_reg();
     box64_state.xmm = box64dl_get_thread_reg_xmm();
 }

@@ -1,4 +1,5 @@
 pub mod ccodegen;
+pub mod emit;
 pub mod exec;
 
 use abi_plan::{Allocation, CallPlan, Loc, Place, Register, X64Register};
