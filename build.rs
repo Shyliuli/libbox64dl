@@ -67,7 +67,11 @@ fn build_box64(out_dir: &Path, platform_flag: Option<&str>) {
     }
 
     println!("cargo:rustc-link-search=native={}/build", out_dir.display());
-    println!("cargo:rustc-link-lib=static=box64core");
+    println!("cargo:rustc-link-lib=static:+whole-archive=box64core");
+    let ver = out_dir.join("box64_export.ver");
+    fs::write(&ver, "{\n  global:\n    my*_*;\n};\n").unwrap();
+    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+    println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={}", ver.display());
     for lib in ["c", "m", "dl", "pthread", "resolv", "util"] {
         println!("cargo:rustc-link-lib={lib}");
     }
