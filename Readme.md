@@ -38,8 +38,9 @@ Patches in `patch/` are applied in filename order to a temporary copy of the pin
 - the ability of generating C stub(not fully generator)
 - struct,union,array
 - function pointer(call)
+- JIT support
 ## WIP
 - function pointer(callback)
-- JIT support
+
 ## Goal
 - `dlopen` / `dlsym` / `dlclose` style API for x64 shared libraries
