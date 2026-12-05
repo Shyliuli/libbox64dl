@@ -49,7 +49,7 @@ fn lower_call<B: CallBackend>(plan: &CallPlan, args: &[Place], b: &mut B) {
                     }
                 }
             }
-            Allocation::Indirect(_) => todo!("indirect arg"),
+           Allocation::Indirect(_) => unreachable!("x86-64 SysV has no indirect args"),
         }
     }
     b.call();
