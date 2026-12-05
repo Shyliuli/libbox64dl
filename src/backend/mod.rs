@@ -67,15 +67,3 @@ fn lower_call<B: CallBackend>(plan: &CallPlan, args: &[Place], b: &mut B) {
     }
 }
 
-// JIT路径看起来会非常美妙，但是要等abi-plan全做好了....
-//
-// TODO: 实现 trait三个后端：
-//   - Exec: 直接执行寄存器/栈操作
-//   - CCodegen: 生成 C 桩代码
-//   - Emit: 生成内存中的 host 机器码
-// TODO: Emit 后端 (JIT 路径，待 abi-plan 完成 LoongArch 等 HostPlan 后实现)
-//   以 CFunc 或类型字符串为哈希查表，在内存中生成桩函数的 host 机器码：
-//   1. 用 HostPlan 生成从宿主函数调用中取得参数的机器码（CCodegen 中这一步由 host C 编译器完成，
-//      运行时无编译器参与故需 HostPlan；）；
-//   2. 用 X64Plan 生成与 CCodegen 一致的修改 box64 寄存器/栈状态的机器码；
-//   3. 调用 DynaCall，再按 X64Plan -> HostPlan 取回返回值。
