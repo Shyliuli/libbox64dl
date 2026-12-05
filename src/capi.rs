@@ -136,20 +136,10 @@ unsafe extern "C" fn box64dl_dlopen(path: *const c_char, flags: c_int) -> *mut c
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn box64dl_sym(handle: *mut c_void, name: *const c_char) -> *mut c_void {
-    unsafe {
-        let emu = thread_get_emu();
-        if emu.is_null() || handle.is_null() {
-            return std::ptr::null_mut();
-        }
-        let handle = &*(handle as *const LibHandle);
-        my_dlsym(emu, handle.raw, name)
-    }
-}
+
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn box64dl_sym_stub(
+unsafe extern "C" fn box64dl_dlsym(
     handle: *mut c_void,
     name: *const c_char,
     cfunc: CFunc,
