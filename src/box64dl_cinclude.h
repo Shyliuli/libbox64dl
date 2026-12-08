@@ -9,6 +9,7 @@
 #include "debug.h"
 #include "guestalloc.h"
 #include "x64emu_private.h"
+#include "bridge.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;

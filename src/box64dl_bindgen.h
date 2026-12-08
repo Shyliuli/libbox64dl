@@ -10,7 +10,7 @@
 #include "x64tls.h"
 #include "env.h"
 #include "sysinfo.h"
-
+#include "bridge.h"
 extern char **environ;
 int init_auxval(int argc, const char **argv, char **env);
 void init_guestalloc(void);
