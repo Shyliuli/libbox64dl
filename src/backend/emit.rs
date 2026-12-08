@@ -12,9 +12,10 @@ use anyhow::{Context, Result, ensure};
 use cinline::c;
 
 use super::{CallBackend, is_xmm, lower_call};
-use crate::capi::bindings::DynaCall;
+use crate::bindings::DynaCall;
 use crate::capi::{LibHandle, emu_regs_offset, emu_xmm_offset, free};
 use crate::jitasm::*;
+use crate::{NativeFunc, X64Func};
 
 fn emu_reg_offset(reg: Register) -> usize {
     if is_xmm(reg) {
@@ -30,14 +31,14 @@ struct EmitBackend<'a> {
     host_args: &'a [Place],
     host_ret: Place,
     guest_ret: Place,
-    func: usize, // guest 目标函数地址
+    func: X64Func, // guest 目标函数地址
     frame_size: usize,
     asm: LoongArch64Asm,
 }
 
 
 impl<'a> EmitBackend<'a> {
-    fn new(host_args: &'a [Place], host_ret: Place, guest_ret: Place, func: usize) -> Self {
+    fn new(host_args: &'a [Place], host_ret: Place, guest_ret: Place, func: X64Func) -> Self {
         // 在host不是sret，而guest是sret时，我们需要一个临时的栈上空间来保存返回值
         let temp_sret = if matches!(guest_ret.alloc, Allocation::Indirect(_))
             && matches!(host_ret.alloc, Allocation::Direct { .. })
@@ -298,7 +299,7 @@ impl CallBackend for EmitBackend<'_> {
 
     fn call(&mut self) {
         self.asm.mov(A0, S0);
-        self.asm.load_u64(A1, self.func as u64);
+        self.asm.load_u64(A1, self.func.as_addr() as u64);
         self.asm.mov(A2, ZERO);
         self.asm.load_u64(T0, DynaCall as *const () as usize as u64);
         self.asm.call_reg(T0);
@@ -314,7 +315,7 @@ impl CallBackend for EmitBackend<'_> {
 ///
 /// host 侧按 LoongArch64 LP64D 收参，guest 侧按 x86-64 SysV 布置寄存器/栈，
 /// 两侧都用 `abi_plan_gen` 算出的 Loc 描述驱动 `EmitBackend` 生成机器码。
-fn emit_plan(cache: &mut StubCache, func: usize, cfunc: CFunc) -> Result<StubPtr> {
+fn emit_plan(cache: &mut StubCache, func: X64Func, cfunc: CFunc) -> Result<NativeFunc> {
     let mut host_plan: CallPlan = unsafe { std::mem::zeroed() };
     let status = abi_plan_gen(ABI::LoongArch64Lp64d, cfunc, &mut host_plan);
     ensure!(
@@ -351,19 +352,12 @@ fn emit_plan(cache: &mut StubCache, func: usize, cfunc: CFunc) -> Result<StubPtr
         free(host_plan.args.cast());
         free(guest_plan.args.cast());
     }
-    Ok(StubPtr(emitted? as *const u8))
+    Ok(NativeFunc::from_addr(emitted?))
 }
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(crate) struct StubPtr(pub(crate) *const u8);
-// SAFETY: 指向只读 RX 代码页，跨线程只读共享
-unsafe impl Send for StubPtr {}
-unsafe impl Sync for StubPtr {}
 
 #[derive(Default)]
 pub(crate) struct StubCache {
-    pub(crate) map: HashMap<usize, StubPtr>,
+    pub(crate) map: HashMap<X64Func, NativeFunc>,
     code_page: Vec<CodePage>,
 }
 // 一个CodePage的字节数
@@ -469,7 +463,7 @@ fn flush_icache(start: *mut u8, len: usize) {
 /// 变参函数无法通过当前基于指针的HashTable获得唯一合法Stub.
 /// 应该考虑，如果这一变参函数频繁被调用，则设置独立的接口(TODO)
 /// 对于简单的日志等，使用runtime_nojit是个好的选择
-pub(crate) fn box64dl_try_get_stub(handle: &LibHandle, func: usize, cfunc: CFunc) -> StubPtr {
+pub(crate) fn box64dl_try_get_stub(handle: &LibHandle, func: X64Func, cfunc: CFunc) -> NativeFunc {
     let mut cache = handle.stubs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(stub) = cache.map.get(&func) {
         return *stub;
@@ -481,8 +475,11 @@ pub(crate) fn box64dl_try_get_stub(handle: &LibHandle, func: usize, cfunc: CFunc
         }
         Err(e) => {
             // TODO: eprintln! 换为thread_local_err+thread_local C字符串
-            eprintln!("box64dl: failed to emit stub for guest func {func:#x}: {e:#}");
-            StubPtr(std::ptr::null())
+            eprintln!(
+                "box64dl: failed to emit stub for guest func {:#x}: {e:#}",
+                func.as_addr()
+            );
+            NativeFunc::from_ptr(std::ptr::null_mut())
         }
     }
 }

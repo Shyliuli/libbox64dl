@@ -2,13 +2,14 @@ use abi_plan::{CallPlan, Register, X64Register};
 use std::ffi::c_void;
 
 use super::{CallBackend, align_down, is_xmm, lower_call};
-use crate::capi::bindings::{DynaCall, thread_get_emu, x64emu_t};
+use crate::X64Func;
+use crate::bindings::{DynaCall, thread_get_emu, x64emu_t};
 use crate::capi::{Xmm, read_reg, read_xmm, write_reg, write_xmm};
 
 // 后端:直接执行，作为解释器
 struct ExecBackend {
     emu: *mut x64emu_t,
-    func: usize,
+    func: X64Func,
     vals: *const *const u8,
     ret_val: *mut u8,
     old_sp: u64,
@@ -48,7 +49,7 @@ impl CallBackend for ExecBackend {
         }
     }
     fn call(&mut self) {
-        unsafe { DynaCall(self.emu, self.func, 0) };
+        unsafe { DynaCall(self.emu, self.func.as_addr(), 0) };
     }
     fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize) {
         assert!(!self.ret_val.is_null());
@@ -67,7 +68,7 @@ impl CallBackend for ExecBackend {
 
 // args_val: void**，每项指向一个参数值；ret_val: 指向返回值缓冲区
 pub(crate) fn call_plan(
-    func: *mut c_void,
+    func: X64Func,
     plan: &CallPlan,
     args_val: *mut c_void,
     ret_val: *mut c_void,
@@ -84,7 +85,7 @@ pub(crate) fn call_plan(
     let vals = args_val as *const *const u8;
     let mut b = ExecBackend {
         emu,
-        func: func as usize,
+        func,
         vals,
         ret_val: ret_val.cast(),
         old_sp: 0,

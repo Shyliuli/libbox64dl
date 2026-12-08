@@ -1,15 +1,25 @@
 mod backend;
 mod capi;
 pub(crate) mod jitasm;
-
+mod bridge;
+mod types;
+#[allow(
+    dead_code,
+    non_camel_case_types,
+    non_upper_case_globals,
+    non_snake_case
+)]
+#[path = "box64_bindings.rs"]
+pub(crate) mod bindings;
+use bindings::*;
 pub use backend::ccodegen::gen_stub;
 pub use capi::Xmm;
+pub use types::{NativeFunc, X64Func};
 
 use anyhow::{Result, bail};
 use cinline::c;
 use std::sync::OnceLock;
 
-use capi::bindings::*;
 
 fn thread_init() -> Result<()> {
     let existing = unsafe { thread_get_emu_no_create() };

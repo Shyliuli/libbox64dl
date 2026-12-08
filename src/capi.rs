@@ -2,11 +2,11 @@ use abi_plan::{ABI, CFunc, CallPlan, Register, abi_plan_gen};
 use cinline::{c, cinclude, cmod};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
-
+use crate::bindings::*;
 use crate::backend::ccodegen::gen_stub_with_check;
 use crate::backend::emit::{StubCache, box64dl_try_get_stub};
 use crate::backend::exec::call_plan;
-use crate::init;
+use crate::{X64Func, init};
 
 pub(crate) struct LibHandle {
     pub(crate) raw: *mut c_void,
@@ -21,16 +21,6 @@ impl LibHandle {
         }
     }
 }
-
-#[allow(
-    dead_code,
-    non_camel_case_types,
-    non_upper_case_globals,
-    non_snake_case
-)]
-#[path = "box64_bindings.rs"]
-pub(crate) mod bindings;
-use bindings::*;
 
 cinclude! {
     #include "box64dl_cinclude.h"
@@ -154,7 +144,7 @@ unsafe extern "C" fn box64dl_dlsym(
         if func.is_null() {
             return std::ptr::null_mut();
         }
-        box64dl_try_get_stub(handle, func as usize, cfunc).0 as *mut c_void
+        box64dl_try_get_stub(handle, X64Func::from_ptr(func), cfunc).as_ptr()
     }
 }
 
@@ -191,7 +181,7 @@ unsafe extern "C" fn box64dl_call_runtime(
     if status != 0 {
         return status;
     }
-    let ret = call_plan(func, &plan, args_val, ret_val);
+    let ret = call_plan(X64Func::from_ptr(func), &plan, args_val, ret_val);
     unsafe { free(plan.args.cast()) };
     ret
 }
@@ -211,6 +201,20 @@ unsafe extern "C" fn box64dl_call(func: *mut c_void) -> i32 {
         DynaCall(emu, func as usize, 0);
         0
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn box64dl_callback(func:*mut c_void,cfunc:CFunc) -> *mut c_void {
+    todo!()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn box64dl_gen_bridge(func:*mut c_void,cfunc:CFunc)->wrapper_t{
+    todo!()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn box64dl_callback_auto(func:*mut c_void,w:wrapper_t){
+    todo!()
 }
 
 // 下面函数用于代码生成时直接操作状态
