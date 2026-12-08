@@ -13,7 +13,7 @@ esac
 
 bindgen src/box64dl_bindgen.h \
     --rust-target 1.82 \
-    --opaque-type '.*' \
+    --opaque-type '.*_s' \
     --no-layout-tests \
     -o src/box64_bindings.rs \
     -- -Ithird_party/box64/src/include $ARCH_FLAG
