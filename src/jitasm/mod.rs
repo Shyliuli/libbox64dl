@@ -218,6 +218,13 @@ impl LoongArch64Asm {
     }
 
     // --- 跳转 / 调用 / 返回 ---
+    pub fn bne(&mut self, rj: u32, rd: u32, offs16: i32) {
+        assert!(
+            offs16 % 4 == 0,
+            "bne offset must be 4-byte aligned: {offs16}"
+        );
+        self.code.push(enc_2ri16(0b010111, offs16 >> 2, rj, rd));
+    }
     pub fn jirl(&mut self, rd: u32, rj: u32, offs18: i32) {
         assert!(
             offs18 % 4 == 0,
@@ -230,6 +237,28 @@ impl LoongArch64Asm {
     }
     pub fn ret(&mut self) {
         self.jirl(ZERO, RA, 0);
+    }
+
+    /// rd = rj + imm（si12 内 1 条 addi.d，否则借 tmp 加载立即数后 add.d）
+    pub fn add_imm(&mut self, rd: u32, rj: u32, imm: i64, tmp: u32) {
+        if (-2048..=2047).contains(&imm) {
+            self.addi_d(rd, rj, imm as i32);
+        } else {
+            assert_ne!(tmp, rj);
+            self.load_u64(tmp, imm as u64);
+            self.add_d(rd, rj, tmp);
+        }
+    }
+
+    /// rd = *(u64*)(base + off)（si12 内 1 条 ld.d，否则借 tmp 用 ldx.d）
+    pub fn ld_d_off(&mut self, rd: u32, base: u32, off: i64, tmp: u32) {
+        if (-2048..=2047).contains(&off) {
+            self.ld_d(rd, base, off as i32);
+        } else {
+            assert_ne!(tmp, base);
+            self.load_u64(tmp, off as u64);
+            self.ldx_d(rd, base, tmp);
+        }
     }
 }
 

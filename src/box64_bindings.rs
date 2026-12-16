@@ -5109,8 +5109,12 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn AddAltJump(bridge: *mut bridge_t, addr: usize, jump_to_addr: usize) -> usize;
 }
+pub type usize_ = usize;
 unsafe extern "C" {
     pub static mut environ: *mut *mut ::std::os::raw::c_char;
+}
+unsafe extern "C" {
+    pub static mut offset_of_box64_state: usize_;
 }
 unsafe extern "C" {
     pub fn init_auxval(

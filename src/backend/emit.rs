@@ -1,31 +1,52 @@
 // LoongArch64 寄存器约定 (仅支持 Host 原生 ABI -> Guest x86-64 ABI):
 //   s0 = emu* (x64emu_t*，跨 DynaCall 保存)
-//   s1 = old_guest_sp (跨 DynaCall 保存)
+//   s1 = old_guest_sp (跨 DynaCall 保存，alloc_stack时保存)
 //   s2 = sret_ptr (宿主传入的 sret 指针，或宿主栈上临时返回缓冲地址)
 //   s3 = guest_sp (alloc_stack 后缓存，供 arg_to_stack 使用)
 //   t0~t3= caller-saved 临时寄存器
 
 use std::collections::HashMap;
 
-use abi_plan::{ABI, Allocation, CFunc, CallPlan, Loc, Place, Register, X64Register, abi_plan_gen};
-use anyhow::{Context, Result, ensure};
+use abi_plan::*;
+use anyhow::{Context, Result, bail, ensure};
 use cinline::c;
 
 use super::{CallBackend, is_xmm, lower_call};
-use crate::bindings::DynaCall;
-use crate::capi::{LibHandle, emu_regs_offset, emu_xmm_offset, free};
+
+use crate::bindings::{DynaCall, offset_of_box64_state};
+use crate::capi::{LibHandle, emu_regs_offset, emu_xmm_offset};
 use crate::jitasm::*;
 use crate::{NativeFunc, X64Func};
 
-fn emu_reg_offset(reg: Register) -> usize {
+enum HostReg {
+    Gpr(u32),
+    Fpr(u32),
+}
+
+/// 模拟 x86-64 寄存器在 `x64emu_t` 中的字节偏移。
+fn emu_reg_offset(reg: X64Register) -> usize {
     if is_xmm(reg) {
-        let i = (reg - X64Register::Xmm0 as u32) as usize;
-        unsafe { emu_xmm_offset() + i * 16 }
+        (unsafe { emu_xmm_offset() }) + (reg as u32 - X64Register::Xmm0 as u32) as usize * 16
     } else {
-        unsafe { emu_regs_offset() + (reg as usize) * 8 }
+        (unsafe { emu_regs_offset() }) + reg as usize * 8
     }
 }
 
+impl HostReg {
+    fn from_abi_plan_reg(r: u32) -> HostReg {
+        let a0 = Loong64Register::A0 as u32;
+        let a7 = Loong64Register::A7 as u32;
+        let fa0 = Loong64Register::Fa0 as u32;
+        let fa7 = Loong64Register::Fa7 as u32;
+        if (a0..=a7).contains(&r) {
+            HostReg::Gpr(A0 + (r - a0))
+        } else if (fa0..=fa7).contains(&r) {
+            HostReg::Fpr(FA0 + (r - fa0))
+        } else {
+            unreachable!("invalid Loong64Register: {r}");
+        }
+    }
+}
 
 struct EmitBackend<'a> {
     host_args: &'a [Place],
@@ -36,19 +57,20 @@ struct EmitBackend<'a> {
     asm: LoongArch64Asm,
 }
 
-
 impl<'a> EmitBackend<'a> {
     fn new(host_args: &'a [Place], host_ret: Place, guest_ret: Place, func: X64Func) -> Self {
-        // 在host不是sret，而guest是sret时，我们需要一个临时的栈上空间来保存返回值
-        let temp_sret = if matches!(guest_ret.alloc, Allocation::Indirect(_))
-            && matches!(host_ret.alloc, Allocation::Direct { .. })
-        {
-            guest_ret.size
+        // 临时栈上空间 解耦host与guest:
+        // Host Direct: 临时栈上空间，ret_from_reg直接拷贝到这里,无论如何没有问题，解耦Guest Direct->Host Direct的不同ABI的分类复杂度
+        // Host InDirect: 直接ret_from_reg拷贝的InDirect空间.
+        let temp_sret = if matches!(host_ret.alloc, Allocation::Direct { .. }) {
+            // 考虑到后续可能有稀奇古怪的各种ABI
+            // 我们很多代码假设了至少16字节，干脆写个不小于16字节.
+            guest_ret.size.max(16)
         } else {
             0
         };
-        // 40B 保存 ra, s0..s3，加temp_sret,16字节对齐
-        let frame_size = (40 + temp_sret + 15) & !15;
+        // 40B 保存 ra, s0..s3，8字节padding 加temp_sret,16字节对齐
+        let frame_size = (48 + temp_sret + 15) & !15;
         Self {
             host_args,
             host_ret,
@@ -61,308 +83,333 @@ impl<'a> EmitBackend<'a> {
     fn code(&self) -> &[u32] {
         &self.asm.code
     }
-    fn emit_get_emu(&mut self) {
-        // 在initial-exec TLS中，emu的偏移是固定的，可以直接计算
-        let tp_off: isize = unsafe { crate::capi::box64_state_tp_offset() };
-        // 把TP+tp_off 的值加载到 S0
-        if (-2048..=2047).contains(&tp_off) {
-            self.asm.ld_d(S0, TP, tp_off as i32);
-        } else {
-            self.asm.load_u64(T0, tp_off as u64);
-            self.asm.ldx_d(S0, TP, T0);
-        }
+    // 我们的box64state使用initial-exec的TLS模型
+    // 因此我们可以用$tp+固定offset访问
+    fn emit_load_emu(&mut self, dst: u32) {
+        // 我们假设它已经运行过init了.
+        let off = unsafe { offset_of_box64_state } as i64;
+        // 解引用把emu *放进去(而不是box64_state)
+        self.asm.ld_d_off(dst, TP, off, T0);
     }
 
     fn emit_prologue(&mut self) {
-        let f = self.frame_size as i32;
-        assert!(f <= 2032);
-        // push callee寄存器
-        self.asm.addi_d(SP, SP, -f);
-        self.asm.st_d(RA, SP, f - 8);
-        self.asm.st_d(S0, SP, f - 16);
-        self.asm.st_d(S1, SP, f - 24);
-        self.asm.st_d(S2, SP, f - 32);
-        self.asm.st_d(S3, SP, f - 40);
-        // 将box64state地址放到s0
-        self.emit_get_emu();
-        // S2: S2即为Host Sret的地址
-        match (self.host_ret.alloc, self.guest_ret.alloc) {
-            // host是sret，则让guest将值写入*A0(即S2的地址复制自A0)
-            (Allocation::Indirect(_), _) => self.asm.mov(S2, A0),
-            // host不是sret，则在栈上临时开一段空间(根据x64规范最多16字节)，然后在epilogue将其复制到对应寄存器
-            (Allocation::Direct { .. }, Allocation::Indirect(_)) => self.asm.mov(S2, SP),
-            _ => {}
+        // 开辟栈帧
+        self.asm.add_imm(SP, SP, -(self.frame_size as i64), T0);
+        self.asm.st_d(RA, SP, 0);
+        self.asm.st_d(S0, SP, 8);
+        self.asm.st_d(S1, SP, 16);
+        self.asm.st_d(S2, SP, 24);
+        self.asm.st_d(S3, SP, 32);
+
+        // s0: 设置emu
+        self.emit_load_emu(S0);
+
+        // s2: 设置sret
+        match self.host_ret.alloc {
+            Allocation::Direct { .. } => {
+                // s2设置为sret(sp+48 的位置)
+                self.asm.addi_d(S2, SP, 48);
+            }
+            Allocation::Indirect(l) => {
+                match l {
+                    // sret 从a0 传进来
+                    Loc::Reg(_) => {
+                        self.asm.addi_d(S2, A0, 0);
+                    }
+                    Loc::Stack(_) => {
+                        unreachable!("sret Loc::Stack is impossible");
+                    }
+                }
+            }
+            Allocation::Void => {}
         }
     }
-
-    fn emit_epilogue(&mut self) {
-        // host为direct，guest为sret,则需要把临时在栈上的sret值复制给对应寄存器
-        if matches!(
-            (self.host_ret.alloc, self.guest_ret.alloc),
-            (Allocation::Direct { .. }, Allocation::Indirect(_))
-        ) {
-            self.emit_copy_ret(S2, 0, 0, self.guest_ret.size);
+    fn emit_ret(&mut self) {
+        // 返回值在栈上
+        // HostPlan 从栈上取ret val
+        if let Allocation::Direct { pieces, len } = self.host_ret.alloc {
+            // Host Indirect时，我们把指针传给了s2，因此ret_from_reg已经做了复制
+            // Host Direct时，s2是栈上的临时空间
+            // 这样我们可以解耦Guest Reg -> Host Reg的问题
+            for i in 0usize..len as usize {
+                //memcpy(sp+48,pieces,pieces.size)
+                if let Loc::Reg(r) = pieces[i].loc {
+                    // 这是abi_plan的寄存器枚举
+                    let r = HostReg::from_abi_plan_reg(r);
+                    match r {
+                        //整数
+                        HostReg::Gpr(r) => {
+                            let off = pieces[i].offset as i32;
+                            match (pieces[i].size, pieces[i].ext) {
+                                (1, Ext::Sext) => self.asm.ld_b(r, S2, off),
+                                (1, Ext::Zext | Ext::None) => self.asm.ld_bu(r, S2, off),
+                                (2, Ext::Sext) => self.asm.ld_h(r, S2, off),
+                                (2, Ext::Zext | Ext::None) => self.asm.ld_hu(r, S2, off),
+                                (4, Ext::Sext) => self.asm.ld_w(r, S2, off),
+                                (4, Ext::Zext | Ext::None) => self.asm.ld_wu(r, S2, off),
+                                // 其他的，比如char[3]，以及正常的int64，都是直接作为值复制
+                                // 对于 char[3] 等，直接拷进寄存器高位无害.
+                                (3 | 5 | 6 | 7 | 8, Ext::None) => self.asm.ld_d(r, S2, off),
+                                (size, ext) => {
+                                    unreachable!("invalid gpr ret piece: size={size}, ext={ext:?}");
+                                }
+                            }
+                        }
+                        // 浮点
+                        HostReg::Fpr(r) => {
+                            let off = pieces[i].offset as i32;
+                            match pieces[i].size {
+                                4 => self.asm.fld_s(r, S2, off),
+                                8 => self.asm.fld_d(r, S2, off),
+                                size => unreachable!("invalid fpr ret piece: size={size}"),
+                            }
+                        }
+                    }
+                } else {
+                    unreachable!("host direct ret cannot be on stack: {:?}", pieces[i].loc);
+                }
+            }
         }
-        // pop....
-        self.asm.ld_d(S0, SP, self.frame_size as i32 - 16);
-        self.asm.ld_d(S1, SP, self.frame_size as i32 - 24);
-        self.asm.ld_d(S2, SP, self.frame_size as i32 - 32);
-        self.asm.ld_d(S3, SP, self.frame_size as i32 - 40);
-        self.asm.ld_d(RA, SP, self.frame_size as i32 - 8);
-        self.asm.addi_d(SP, SP, self.frame_size as i32);
-        // jmp ra
+    }
+    fn emit_epilogue(&mut self) {
+        self.emit_ret();
+        self.asm.ld_d(S3, SP, 32);
+        self.asm.ld_d(S2, SP, 24);
+        self.asm.ld_d(S1, SP, 16);
+        self.asm.ld_d(S0, SP, 8);
+        self.asm.ld_d(RA, SP, 0);
+        self.asm.add_imm(SP, SP, self.frame_size as i64, T0);
         self.asm.jirl(ZERO, RA, 0);
     }
 
-    fn ld_d_off(&mut self, dst: u32, base: u32, off: usize) {
-        if off <= 2047 {
-            self.asm.ld_d(dst, base, off as i32);
-        } else {
-            self.asm.load_u64(T0, off as u64);
-            self.asm.ldx_d(dst, base, T0);
+    fn emit_copy_bytes(&mut self, src: u32, dst: u32, dst_offset: usize, size: usize) {
+        if size <= 32 {
+            for i in 0..size {
+                self.asm.ld_bu(T2, src, i as i32);
+                self.asm.st_b(T2, dst, (dst_offset + i) as i32);
+            }
+            return;
+        }
+
+        assert_eq!(dst_offset, 0, "large copy must start at dst");
+        self.asm.load_u64(T2, size as u64);
+        let loop_start = self.asm.code.len();
+        self.asm.ld_bu(T3, src, 0);
+        self.asm.st_b(T3, dst, 0);
+        self.asm.addi_d(src, src, 1);
+        self.asm.addi_d(dst, dst, 1);
+        self.asm.addi_d(T2, T2, -1);
+        // loongarch 指令长度4字节
+        let loop_offset = -((self.asm.code.len() - loop_start) as i32) * 4;
+        // jmp
+        self.asm.bne(T2, ZERO, loop_offset);
+    }
+
+    fn emit_store_gpr_bytes(&mut self, src: u32, dst: u32, dst_offset: i32, size: usize) {
+        match size {
+            0 => {}
+            1 => self.asm.st_b(src, dst, dst_offset),
+            2 => self.asm.st_h(src, dst, dst_offset),
+            4 => self.asm.st_w(src, dst, dst_offset),
+            8 => self.asm.st_d(src, dst, dst_offset),
+            size if size < 8 => {
+                self.asm.mov(T2, src);
+                for i in 0..size {
+                    self.asm.st_b(T2, dst, dst_offset + i as i32);
+                    if i + 1 < size {
+                        self.asm.srli_d(T2, T2, 8);
+                    }
+                }
+            }
+            size => unreachable!("invalid GPR copy size: {size}"),
         }
     }
 
-    fn st_d_off(&mut self, val: u32, base: u32, off: usize) {
-        if off <= 2047 {
-            self.asm.st_d(val, base, off as i32);
-        } else {
-            self.asm.load_u64(T0, off as u64);
-            self.asm.stx_d(val, base, T0);
-        }
-    }
-
-    fn addr_for(&mut self, base: u32, off: usize, tmp: u32) -> (u32, i32) {
-        if off <= 2047 { return (base, off as i32); }
-        self.asm.load_u64(tmp, off as u64);
-        self.asm.add_d(tmp, base, tmp);
-        (tmp, 0)
-    }
-
-    fn emit_mem_copy(&mut self, sb: u32, mut so: usize, db: u32, mut doff: usize, mut len: usize) {
-        while len > 0 {
-            let (sr, si) = self.addr_for(sb, so, T0);
-            let (dr, di) = self.addr_for(db, doff, T3);
-            let step = match len {
-                8.. => { self.asm.ld_d(T2, sr, si); self.asm.st_d(T2, dr, di); 8 }
-                4.. => { self.asm.ld_w(T2, sr, si); self.asm.st_w(T2, dr, di); 4 }
-                2.. => { self.asm.ld_h(T2, sr, si); self.asm.st_h(T2, dr, di); 2 }
-                _ => { self.asm.ld_b(T2, sr, si); self.asm.st_b(T2, dr, di); 1 }
-            };
-            so += step; doff += step; len -= step;
-        }
-    }
-
-    // 把宿主第 idx 个参数的 [arg_off .. arg_off + size] 写到 guest 内存 [dst_base + dst_off]
     fn emit_copy_arg(
         &mut self,
         idx: usize,
-        arg_off: usize,
+        arg_offset: usize,
         dst_base: u32,
-        dst_off: usize,
+        dst_offset: usize,
         size: usize,
     ) {
-        match self.host_args[idx].alloc {
-            Allocation::Void => {}
-            Allocation::Indirect(loc) => {
-                let src = match loc {
-                    Loc::Reg(r) => { assert!(r < 8); A0 + r }
-                    Loc::Stack(off) => { self.ld_d_off(T1, SP, self.frame_size + off); T1 }
-                };
-                self.emit_mem_copy(src, arg_off, dst_base, dst_off, size);
-            }
-            Allocation::Direct { pieces, len } => {
-                for p in &pieces[..len as usize] {
-                    let (lo, hi) = (arg_off.max(p.offset), (arg_off + size).min(p.offset + p.size));
-                    if lo >= hi { continue; }
-                    let (n, s_off, d_off) = (hi - lo, lo - p.offset, dst_off + (lo - arg_off));
-                    match p.loc {
-                        Loc::Stack(off) => self.emit_mem_copy(SP, self.frame_size + off + s_off, dst_base, d_off, n),
-                        Loc::Reg(r) if r >= 8 => {
-                            assert!(s_off == 0);
-                            let (db, di) = self.addr_for(dst_base, d_off, T0);
-                            match n {
-                                4 => self.asm.fst_s(FA0 + r - 8, db, di),
-                                8 => self.asm.fst_d(FA0 + r - 8, db, di),
-                                _ => unreachable!(),
-                            }
-                        }
-                        Loc::Reg(r) => {
-                            if s_off == 0 { self.asm.mov(T1, A0 + r); }
-                            else { self.asm.srli_d(T1, A0 + r, (s_off * 8) as u32); }
-                            let (mut rem, mut cur) = (n, d_off);
-                            while rem > 0 {
-                                let (db, di) = self.addr_for(dst_base, cur, T0);
-                                let step = match rem {
-                                    8 => { self.asm.st_d(T1, db, di); 8 }
-                                    4.. => { self.asm.st_w(T1, db, di); 4 }
-                                    2.. => { self.asm.st_h(T1, db, di); 2 }
-                                    _ => { self.asm.st_b(T1, db, di); 1 }
-                                };
-                                rem -= step; cur += step;
-                                if rem > 0 { self.asm.srli_d(T1, T1, (step * 8) as u32); }
-                            }
-                        }
-                    }
-                }
-            }
+        if size == 0 {
+            return;
         }
-    }
 
-    // 从 guest 内存 [src_base + src_off] 写回宿主返回值 (Direct -> a0/a1/fa0/fa1; Indirect -> [s2 + ret_off])
-    fn emit_copy_ret(&mut self, src_base: u32, src_off: usize, ret_off: usize, size: usize) {
-        match self.host_ret.alloc {
-            Allocation::Void => {}
-            Allocation::Indirect(_) => self.emit_mem_copy(src_base, src_off, S2, ret_off, size),
+        let arg = self.host_args[idx];
+        self.asm.add_imm(T0, dst_base, dst_offset as i64, T3);
+
+        match arg.alloc {
             Allocation::Direct { pieces, len } => {
-                for p in &pieces[..len as usize] {
-                    let (lo, hi) = (ret_off.max(p.offset), (ret_off + size).min(p.offset + p.size));
-                    if lo >= hi { continue; }
-                    let (n, s_off, d_in) = (hi - lo, src_off + (lo - ret_off), lo - p.offset);
-                    match p.loc {
-                        Loc::Stack(_) => unreachable!("host ret cannot be stack"),
-                        Loc::Reg(r) if r >= 8 => {
-                            assert!(d_in == 0);
-                            let (sb, si) = self.addr_for(src_base, s_off, T0);
-                            match n {
-                                4 => self.asm.fld_s(FA0 + r - 8, sb, si),
-                                8 => self.asm.fld_d(FA0 + r - 8, sb, si),
-                                _ => unreachable!(),
-                            }
-                        }
-                        Loc::Reg(r) => {
-                            let gr = A0 + r;
-                            if n == 8 {
-                                assert!(d_in == 0);
-                                let (sb, si) = self.addr_for(src_base, s_off, T0);
-                                self.asm.ld_d(gr, sb, si);
-                                continue;
-                            }
-                            if d_in == 0 { self.asm.mov(gr, ZERO); }
-                            let (mut rem, mut cur_s, mut bit) = (n, s_off, (d_in * 8) as u32);
-                            while rem > 0 {
-                                let (sb, si) = self.addr_for(src_base, cur_s, T0);
-                                let step = match rem {
-                                    4.. => { self.asm.ld_wu(T1, sb, si); 4 }
-                                    2.. => { self.asm.ld_hu(T1, sb, si); 2 }
-                                    _ => { self.asm.ld_bu(T1, sb, si); 1 }
+                let end = arg_offset + size;
+                for piece in &pieces[..len as usize] {
+                    let lo = arg_offset.max(piece.offset);
+                    let hi = end.min(piece.offset + piece.size);
+                    if lo >= hi {
+                        continue;
+                    }
+
+                    let copy_size = hi - lo;
+                    let src_offset = lo - piece.offset;
+                    let target_offset = (lo - arg_offset) as i32;
+                    match piece.loc {
+                        Loc::Reg(r) => match HostReg::from_abi_plan_reg(r) {
+                            HostReg::Gpr(r) => {
+                                let src = if src_offset == 0 {
+                                    r
+                                } else {
+                                    assert!(src_offset * 8 < 64);
+                                    self.asm.srli_d(T2, r, (src_offset * 8) as u32);
+                                    T2
                                 };
-                                self.asm.bstrins_d(gr, T1, bit + (step * 8) as u32 - 1, bit);
-                                rem -= step; cur_s += step; bit += (step * 8) as u32;
+                                self.emit_store_gpr_bytes(src, T0, target_offset, copy_size);
                             }
+                            HostReg::Fpr(r) => {
+                                assert_eq!(src_offset, 0, "partial FPR piece cannot be copied");
+                                match copy_size {
+                                    4 => self.asm.fst_s(r, T0, target_offset),
+                                    8 => self.asm.fst_d(r, T0, target_offset),
+                                    size => unreachable!("invalid FPR piece size: {size}"),
+                                }
+                            }
+                        },
+                        Loc::Stack(stack_offset) => {
+                            self.asm.add_imm(
+                                T1,
+                                SP,
+                                (self.frame_size + stack_offset + src_offset) as i64,
+                                T2,
+                            );
+                            self.emit_copy_bytes(
+                                T1,
+                                T0,
+                                target_offset as usize,
+                                copy_size,
+                            );
                         }
                     }
                 }
             }
+            Allocation::Indirect(loc) => {
+                match loc {
+                    Loc::Reg(r) => match HostReg::from_abi_plan_reg(r) {
+                        HostReg::Gpr(r) => self.asm.mov(T1, r),
+                        HostReg::Fpr(_) => {
+                            unreachable!("indirect argument pointer cannot be in an FPR")
+                        }
+                    },
+                    Loc::Stack(stack_offset) => {
+                        self.asm
+                            .ld_d_off(T1, SP, (self.frame_size + stack_offset) as i64, T2);
+                    }
+                }
+                if arg_offset != 0 {
+                    self.asm.add_imm(T1, T1, arg_offset as i64, T2);
+                }
+                self.emit_copy_bytes(T1, T0, 0, size);
+            }
+            Allocation::Void => unreachable!("void argument has nonzero copy size: {size}"),
         }
     }
 }
 impl CallBackend for EmitBackend<'_> {
     fn alloc_stack(&mut self, size: u64) {
-        let rsp_off = emu_reg_offset(X64Register::Rsp.into());
-        self.ld_d_off(S1, S0, rsp_off);
-        if size == 0 {
-            self.asm.mov(S3, S1);
-        } else if size <= 2048 {
-            self.asm.addi_d(S3, S1, -(size as i32));
-        } else {
-            self.asm.load_u64(T0, size);
-            self.asm.sub_d(S3, S1, T0);
-        }
-        // 16 字节向下对齐
+        //  uint64_t __old_sp = box64_state.regs[RSP];
+        //  uint64_t __sp = align_down(__old_sp - {size}, 16);
+        //  box64_state.regs[RSP] = __sp;"
+        // emu: s0
+        // old_sp:s1
+        // sp:s3
+        let offset = emu_reg_offset(X64Register::Rsp);
+        // old_sp = *(emu + offset)   (emu{gpr.....})
+        self.asm.ld_d(S1, S0, offset as i32);
+        // sp = old_sp - size
+        self.asm.add_imm(S3, S1, -(size as i64), T0);
+        // sp[0..3] = 0 (对齐)
         self.asm.bstrins_d(S3, ZERO, 3, 0);
-        self.st_d_off(S3, S0, rsp_off);
+        // *(emu + offset) = sp
+        self.asm.st_d(S3, S0, offset as i32);
     }
-
     fn restore_stack(&mut self) {
-        let rsp_off = emu_reg_offset(X64Register::Rsp.into());
-        self.st_d_off(S1, S0, rsp_off);
+        // *(emu + offset) = old_sp
+        let offset = emu_reg_offset(X64Register::Rsp);
+        self.asm.st_d(S1, S0, offset as i32);
     }
 
     fn setup_sret(&mut self) {
-        let rdi_off = emu_reg_offset(X64Register::Rdi.into());
-        self.st_d_off(S2, S0, rdi_off);
+        // box64_state.regs[RDI] = (u64)&__ret;
+        // __ret : s2
+        let offset = emu_reg_offset(X64Register::Rdi);
+        self.asm.st_d(S2, S0, offset as i32);
     }
 
     fn arg_to_stack(&mut self, idx: usize, offset: usize, size: usize) {
         self.emit_copy_arg(idx, 0, S3, offset, size);
     }
 
-    fn arg_to_reg(&mut self, idx: usize, reg: Register, byte_off: usize, size: usize) {
-        let reg_off = emu_reg_offset(reg);
-        self.st_d_off(ZERO, S0, reg_off);
-        if is_xmm(reg) {
-            self.st_d_off(ZERO, S0, reg_off + 8);
-        }
-        self.emit_copy_arg(idx, byte_off, S0, reg_off, size);
+    fn arg_to_reg(&mut self, idx: usize, reg: X64Register, byte_off: usize, size: usize) {
+        let reg_offset = emu_reg_offset(reg);
+        self.emit_copy_arg(idx, byte_off, S0, reg_offset, size);
     }
 
     fn call(&mut self) {
+        // DynaCall(emu,func,0)
         self.asm.mov(A0, S0);
         self.asm.load_u64(A1, self.func.as_addr() as u64);
         self.asm.mov(A2, ZERO);
-        self.asm.load_u64(T0, DynaCall as *const () as usize as u64);
+        self.asm
+            .load_u64(T0, DynaCall as *const () as usize as u64);
         self.asm.call_reg(T0);
     }
 
-    fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize) {
-        let reg_off = emu_reg_offset(reg);
-        self.emit_copy_ret(S0, reg_off, byte_off, size);
+    fn ret_from_reg(&mut self, reg: X64Register, byte_off: usize, size: usize) {
+        let reg_offset = emu_reg_offset(reg);
+        // _ret=emu->reg()
+        // 无条件复制给_ret(s2) 并在后面函数返回时映射到宿主寄存器
+        self.asm.add_imm(T1, S0, reg_offset as i64, T3);
+        self.asm.add_imm(T0, S2, byte_off as i64, T3);
+        self.emit_copy_bytes(T1, T0, 0, size);
     }
 }
-
-/// 为函数生成Stub
-///
-/// host 侧按 LoongArch64 LP64D 收参，guest 侧按 x86-64 SysV 布置寄存器/栈，
-/// 两侧都用 `abi_plan_gen` 算出的 Loc 描述驱动 `EmitBackend` 生成机器码。
-fn emit_plan(cache: &mut StubCache, func: X64Func, cfunc: CFunc) -> Result<NativeFunc> {
-    let mut host_plan: CallPlan = unsafe { std::mem::zeroed() };
+/// 基于C函数类型生成桩函数
+/// Stubs: 桩函数管理器
+/// func: x64函数指针
+/// cfunc: C函数的args与ret类型
+/// 返回值: 桩函数指针
+fn emit_plan(stubs: &mut Stubs, func: X64Func, cfunc: CFunc) -> Result<NativeFunc> {
+    let mut host_plan = unsafe { core::mem::zeroed() };
     let status = abi_plan_gen(ABI::LoongArch64Lp64d, cfunc, &mut host_plan);
-    ensure!(
-        status == 0,
-        "abi_plan_gen(host) failed with status {status}"
-    );
+    if status != 0 {
+        bail!("abi_plan_gen failed,status: {}", status);
+    }
+    let host_args = host_plan.get_args();
 
-    let mut guest_plan: CallPlan = unsafe { std::mem::zeroed() };
+    let mut guest_plan = unsafe { core::mem::zeroed() };
     let status = abi_plan_gen(ABI::X86_64Sysv, cfunc, &mut guest_plan);
     if status != 0 {
-        unsafe { free(host_plan.args.cast()) };
-        anyhow::bail!("abi_plan_gen(guest) failed with status {status}");
+        bail!("abi_plan_gen failed,status: {}", status);
     }
 
-    let host_args = if host_plan.args_len == 0 {
-        &[][..]
-    } else {
-        // SAFETY: abi_plan_gen 成功时保证 args 指向 args_len 个合法 Place
-        unsafe { core::slice::from_raw_parts(host_plan.args, host_plan.args_len) }
-    };
-    let guest_args = if guest_plan.args_len == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(guest_plan.args, guest_plan.args_len) }
-    };
+    let mut backend = EmitBackend::new(host_args, host_plan.ret, guest_plan.ret, func);
 
-    let mut b = EmitBackend::new(host_args, host_plan.ret, guest_plan.ret, func);
-    b.emit_prologue();
-    lower_call(&guest_plan, guest_args, &mut b);
-    b.emit_epilogue();
-    let emitted = cache.emit_to_stub(b.code());
-    // plan.args 由 abi_plan 内部 malloc 分配，必须释放
-    unsafe {
-        free(host_plan.args.cast());
-        free(guest_plan.args.cast());
-    }
-    Ok(NativeFunc::from_addr(emitted?))
+    backend.emit_prologue();
+    lower_call(&guest_plan, &mut backend);
+    backend.emit_epilogue();
+
+    // 这里不需要注册到hash表
+    let stub_addr = stubs.emit_to_stub(backend.code())?;
+    Ok(NativeFunc::from_addr(stub_addr))
 }
 
 #[derive(Default)]
-pub(crate) struct StubCache {
+pub(crate) struct Stubs {
     pub(crate) map: HashMap<X64Func, NativeFunc>,
     code_page: Vec<CodePage>,
 }
 // 一个CodePage的字节数
 const STUB_CACHE_PAGE_SIZE: usize = 1024 * 64;
-impl StubCache {
+impl Stubs {
     fn emit_to_stub(&mut self, stub: &[u32]) -> Result<usize> {
         // stub.len() 是指令条数，容量按字节比较，一条 LoongArch64 指令 4 字节
         let bytes = stub.len().checked_mul(4).context("stub size overflow")?;
@@ -426,36 +473,32 @@ impl CodePage {
         self.cap - self.used
     }
     fn write(&mut self, data: &[u32]) -> Result<usize> {
-        let bytes = data.len().checked_mul(4).context("stub size overflow")?;
-        ensure!(
-            bytes <= self.remaining(),
-            "code page is full: need {bytes} bytes, only {} left",
-            self.remaining()
-        );
-        let start = unsafe { self.ptr.add(self.used) };
-        if !data.is_empty() {
-            // SAFETY: 前面已保证剩余空间够 bytes，copy_nonoverlapping 的元素个数是 u32 个数
-            // 而不是字节数(传字节数会写坏页外的内存)
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), start.cast::<u32>(), data.len())
-            };
+        let data_size = data.len() * 4;
+        if self.remaining() < data_size {
+            bail!(
+                "stub is too large: {} bytes (limit: {})",
+                data_size,
+                self.remaining()
+            )
         }
-        self.used += bytes;
-        flush_icache(start, bytes);
-        Ok(start as usize)
+        unsafe {
+            let ptr = self.ptr.add(self.used);
+            // 拷贝数据到当前页的剩余空间
+            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, ptr, data.len() * 4);
+
+            self.used += data.len() * 4;
+            flush_icache(ptr, data_size);
+            Ok(ptr as usize)
+        }
     }
 }
-
 /// 写入的指令必须与 I-cache 同步后才能执行(LoongArch64/AArch64 等平台需要，
 /// x86 是强一致的所以该内建在 x86 上退化为空操作)
 fn flush_icache(start: *mut u8, len: usize) {
-    if len == 0 || start.is_null() {
-        return;
-    }
     unsafe {
         c! {(start: *mut u8, len: usize)
-            __builtin___clear_cache((char*)start, (char*)start + len);
-        };
+            __builtin___clear_cache(start, start + len);
+        }
     }
 }
 

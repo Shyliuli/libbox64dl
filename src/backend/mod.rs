@@ -8,9 +8,39 @@ fn align_down(x: u64, align: u64) -> u64 {
     x & !(align - 1)
 }
 
-fn is_xmm(r: Register) -> bool {
-    r >= (X64Register::Xmm0 as u32)
+fn x64_register(reg: Register) -> X64Register {
+    const REGISTERS: [X64Register; 18] = [
+        X64Register::Rax,
+        X64Register::Rcx,
+        X64Register::Rdx,
+        X64Register::Rbx,
+        X64Register::Rsp,
+        X64Register::Rbp,
+        X64Register::Rsi,
+        X64Register::Rdi,
+        X64Register::R8,
+        X64Register::R9,
+        X64Register::Xmm0,
+        X64Register::Xmm1,
+        X64Register::Xmm2,
+        X64Register::Xmm3,
+        X64Register::Xmm4,
+        X64Register::Xmm5,
+        X64Register::Xmm6,
+        X64Register::Xmm7,
+    ];
+
+    match REGISTERS.get(reg as usize) {
+        Some(reg) => *reg,
+        None => unreachable!("invalid x86-64 register: {reg}"),
+    }
 }
+
+fn is_xmm(reg: X64Register) -> bool {
+    reg as u32 >= X64Register::Xmm0 as u32
+}
+
+
 
 // 我们将Call抽象为一个解释器
 // 它读取CallPlan，并解析执行一些操作
@@ -27,17 +57,18 @@ trait CallBackend {
     fn restore_stack(&mut self);
     fn setup_sret(&mut self);
     fn arg_to_stack(&mut self, idx: usize, offset: usize, size: usize);
-    fn arg_to_reg(&mut self, idx: usize, reg: Register, byte_off: usize, size: usize);
+    fn arg_to_reg(&mut self, idx: usize, reg: X64Register, byte_off: usize, size: usize);
     fn call(&mut self);
-    fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize);
+    fn ret_from_reg(&mut self, reg: X64Register, byte_off: usize, size: usize);
 }
 
 // 抽象出来的call解释器
-fn lower_call<B: CallBackend>(plan: &CallPlan, args: &[Place], b: &mut B) {
+fn lower_call<B: CallBackend>(plan: &CallPlan, b: &mut B) {
     b.alloc_stack(plan.stack_size as u64);
     if matches!(plan.ret.alloc, Allocation::Indirect(_)) {
         b.setup_sret();
     }
+    let args = plan.get_args();
     for (i, p) in args.iter().enumerate() {
         match p.alloc {
             Allocation::Void => {}
@@ -45,7 +76,9 @@ fn lower_call<B: CallBackend>(plan: &CallPlan, args: &[Place], b: &mut B) {
                 for piece in &pieces[..len as usize] {
                     match piece.loc {
                         Loc::Stack(offset) => b.arg_to_stack(i, offset, piece.size),
-                        Loc::Reg(reg) => b.arg_to_reg(i, reg, piece.offset, piece.size),
+                        Loc::Reg(reg) => {
+                            b.arg_to_reg(i, x64_register(reg), piece.offset, piece.size)
+                        }
                     }
                 }
             }
@@ -59,7 +92,7 @@ fn lower_call<B: CallBackend>(plan: &CallPlan, args: &[Place], b: &mut B) {
         Allocation::Direct { pieces, len } => {
             for piece in &pieces[..len as usize] {
                 match piece.loc {
-                    Loc::Reg(reg) => b.ret_from_reg(reg, piece.offset, piece.size),
+                    Loc::Reg(reg) => b.ret_from_reg(x64_register(reg), piece.offset, piece.size),
                     Loc::Stack(_) => unreachable!("return layout cannot be stack"),
                 }
             }

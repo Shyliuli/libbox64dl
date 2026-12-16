@@ -1,10 +1,10 @@
-use abi_plan::{CallPlan, Register, X64Register};
+use abi_plan::{CallPlan, X64Register};
 use std::ffi::c_void;
 
 use super::{CallBackend, align_down, is_xmm, lower_call};
 use crate::X64Func;
 use crate::bindings::{DynaCall, thread_get_emu, x64emu_t};
-use crate::capi::{Xmm, read_reg, read_xmm, write_reg, write_xmm};
+use crate::capi::{read_reg, read_xmm, write_reg, write_xmm};
 
 // 后端:直接执行，作为解释器
 struct ExecBackend {
@@ -33,31 +33,30 @@ impl CallBackend for ExecBackend {
         let dst = (self.sp as usize + offset) as *mut u8;
         unsafe { std::ptr::copy_nonoverlapping(*self.vals.add(idx), dst, size) };
     }
-    fn arg_to_reg(&mut self, idx: usize, reg: Register, byte_off: usize, size: usize) {
-        let mut v = 0u64;
+    fn arg_to_reg(&mut self, idx: usize, reg: X64Register, byte_off: usize, size: usize) {
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                (*self.vals.add(idx)).add(byte_off),
-                (&raw mut v).cast(),
-                size,
-            );
+            let src = (*self.vals.add(idx)).add(byte_off);
             if is_xmm(reg) {
-                write_xmm(self.emu, reg, Xmm { lo: v, hi: 0 });
+                let mut x = read_xmm(self.emu, reg.into());
+                std::ptr::copy_nonoverlapping(src, (&raw mut x.lo).cast(), size);
+                write_xmm(self.emu, reg.into(), x);
             } else {
-                write_reg(self.emu, reg, v);
+                let mut v = read_reg(self.emu, reg.into());
+                std::ptr::copy_nonoverlapping(src, (&raw mut v).cast(), size);
+                write_reg(self.emu, reg.into(), v);
             }
         }
     }
     fn call(&mut self) {
         unsafe { DynaCall(self.emu, self.func.as_addr(), 0) };
     }
-    fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize) {
+    fn ret_from_reg(&mut self, reg: X64Register, byte_off: usize, size: usize) {
         assert!(!self.ret_val.is_null());
         let v = unsafe {
             if is_xmm(reg) {
-                read_xmm(self.emu, reg).lo
+                read_xmm(self.emu, reg.into()).lo
             } else {
-                read_reg(self.emu, reg)
+                read_reg(self.emu, reg.into())
             }
         };
         unsafe {
@@ -77,11 +76,6 @@ pub(crate) fn call_plan(
     if emu.is_null() || func.is_null() {
         return -1;
     }
-    let args = if plan.args_len == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(plan.args, plan.args_len) }
-    };
     let vals = args_val as *const *const u8;
     let mut b = ExecBackend {
         emu,
@@ -91,6 +85,6 @@ pub(crate) fn call_plan(
         old_sp: 0,
         sp: 0,
     };
-    lower_call(plan, args, &mut b);
+    lower_call(plan, &mut b);
     0
 }

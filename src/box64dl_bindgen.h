@@ -11,7 +11,9 @@
 #include "env.h"
 #include "sysinfo.h"
 #include "bridge.h"
+typedef size_t usize;
 extern char **environ;
+extern usize offset_of_box64_state;
 int init_auxval(int argc, const char **argv, char **env);
 void init_guestalloc(void);
 void *my_dlopen(x64emu_t *emu, const char *filename, int flag);

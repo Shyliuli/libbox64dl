@@ -4,30 +4,30 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
 use crate::bindings::*;
 use crate::backend::ccodegen::gen_stub_with_check;
-use crate::backend::emit::{StubCache, box64dl_try_get_stub};
+use crate::backend::emit::{Stubs, box64dl_try_get_stub};
 use crate::backend::exec::call_plan;
 use crate::{X64Func, init};
 
 pub(crate) struct LibHandle {
     pub(crate) raw: *mut c_void,
-    pub(crate) stubs: Mutex<StubCache>,
+    pub(crate) stubs: Mutex<Stubs>,
 }
 
 impl LibHandle {
     fn new(raw: *mut c_void) -> Self {
         Self {
             raw,
-            stubs: Mutex::new(StubCache::default()),
+            stubs: Mutex::new(Stubs::default()),
         }
     }
 }
 
 cinclude! {
     #include "box64dl_cinclude.h"
-    typedef struct Xmm { uint64_t lo; uint64_t hi; } Xmm;
+    typedef struct Xmm { u64 lo; u64 hi; } Xmm;
     typedef struct Box64State {
         x64emu_t* emu;
-        uint64_t* regs;
+        u64* regs;
         Xmm* xmm;
     } Box64State;
 }
@@ -38,17 +38,28 @@ pub struct Xmm {
     pub lo: u64,
     pub hi: u64,
 }
-
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Box64State{
+    pub emu: *mut x64emu_t,
+    pub regs: *mut u64,
+    pub xmm: *mut Xmm,
+}
 cmod! {
     #include <stddef.h>
+    static inline usize read_tp(void) {
+    return (usize)__builtin_thread_pointer();
+}
     // 使用initial-exec的TLS模型保证它的offset是固定可计算的
     // 否则在热路径我们需要一次额外的函数调用
     __thread __attribute__((tls_model("initial-exec"))) Box64State box64_state;
-
+    // global
+    usize offset_of_box64_state;
     void init_box64_state(x64emu_t* emu) {
         box64_state.emu = emu;
-        box64_state.regs = (uint64_t*)emu->regs;
+        box64_state.regs = (u64*)emu->regs;
         box64_state.xmm = (Xmm*)emu->xmm;
+        offset_of_box64_state =(usize)&box64_state - read_tp();
     }
 
     size_t emu_regs_offset(void) {
@@ -58,21 +69,10 @@ cmod! {
     size_t emu_xmm_offset(void) {
         return offsetof(x64emu_t, xmm);
     }
-
-    intptr_t box64_state_tp_offset(void) {
-    #if defined(__loongarch__)
-        uintptr_t tp;
-        __asm__("move %0, $tp" : "=r"(tp));
-        return (intptr_t)((uintptr_t)&box64_state - tp);
-    #else
-        return 0;
-    #endif
-    }
-
-    void write_reg(x64emu_t* emu, uint32_t r, uint64_t v) {
+    void write_reg(x64emu_t* emu, uint32_t r, u64 v) {
         emu->regs[r].q[0] = v;
     }
-    uint64_t read_reg(x64emu_t* emu, uint32_t r) {
+    u64 read_reg(x64emu_t* emu, uint32_t r) {
         return emu->regs[r].q[0];
     }
     void write_xmm(x64emu_t* emu, uint32_t r, Xmm x) {
@@ -89,7 +89,6 @@ cmod! {
 
 unsafe extern "C" {
     pub(crate) fn init_box64_state(emu: *mut x64emu_t);
-    pub(crate) fn box64_state_tp_offset() -> isize;
     pub(crate) fn emu_regs_offset() -> usize;
     pub(crate) fn emu_xmm_offset() -> usize;
     pub(crate) fn write_reg(emu: *mut x64emu_t, r: Register, v: u64);
@@ -97,7 +96,7 @@ unsafe extern "C" {
     pub(crate) fn write_xmm(emu: *mut x64emu_t, r: Register, x: Xmm);
     pub(crate) fn read_xmm(emu: *mut x64emu_t, r: Register) -> Xmm;
     pub(crate) fn malloc(size: usize) -> *mut c_void;
-    pub(crate) fn free(ptr: *mut c_void);
+
 }
 
 #[unsafe(no_mangle)]
@@ -181,9 +180,7 @@ unsafe extern "C" fn box64dl_call_runtime(
     if status != 0 {
         return status;
     }
-    let ret = call_plan(X64Func::from_ptr(func), &plan, args_val, ret_val);
-    unsafe { free(plan.args.cast()) };
-    ret
+    call_plan(X64Func::from_ptr(func), &plan, args_val, ret_val)
 }
 
 #[unsafe(no_mangle)]
@@ -249,7 +246,7 @@ unsafe extern "C" fn box64dl_get_thread_reg_xmm() -> *mut Xmm {
             return std::ptr::null_mut();
         }
         let p = c! { (emu: *mut x64emu_t) -> usize
-            return (uintptr_t)emu->xmm;
+            return (usize)emu->xmm;
         };
         p as *mut Xmm
     }

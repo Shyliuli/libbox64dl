@@ -1,10 +1,10 @@
-use abi_plan::{ABI, CFunc, CallPlan, Register, X64Register, abi_plan_gen};
+use abi_plan::{ABI, CFunc, CallPlan, X64Register, abi_plan_gen};
 use anyhow::{Result, bail, ensure};
 use std::ffi::{CStr, c_char};
 use std::fmt::Write;
 
 use super::{CallBackend, is_xmm, lower_call};
-use crate::capi::{free, malloc};
+use crate::capi::{malloc};
 
 // 生成函数体，不负责生成函数声明
 // 函数声明我们假设为RetType stub_name(Type0 __arg0,Type1 __arg1,....)
@@ -44,22 +44,19 @@ impl CallBackend for CCodegenBackend {
         )
         .expect("writeln error!");
     }
-    fn arg_to_reg(&mut self, idx: usize, reg: Register, byte_off: usize, size: usize) {
+    fn arg_to_reg(&mut self, idx: usize, reg: X64Register, byte_off: usize, size: usize) {
         if is_xmm(reg) {
-            let i = reg - (X64Register::Xmm0 as u32);
+            let i = reg as u32 - X64Register::Xmm0 as u32;
             writeln!(
                 self.func,
-                "box64_state.xmm[{i}].hi = 0;\n\
-                 box64_state.xmm[{i}].lo = 0;\n\
-                 memcpy(&box64_state.xmm[{i}].lo, (const char*)&__arg{idx} + {byte_off}, {size});"
+                "memcpy(&box64_state.xmm[{i}].lo, (const char*)&__arg{idx} + {byte_off}, {size});"
             )
             .expect("writeln error!");
         } else {
             let r = reg as u32;
             writeln!(
                 self.func,
-                "box64_state.regs[{r}] = 0;\n\
-                 memcpy(&box64_state.regs[{r}], (const char*)&__arg{idx} + {byte_off}, {size});"
+                "memcpy(&box64_state.regs[{r}], (const char*)&__arg{idx} + {byte_off}, {size});"
             )
             .expect("writeln error!");
         }
@@ -72,9 +69,9 @@ impl CallBackend for CCodegenBackend {
         )
         .expect("writeln error!");
     }
-    fn ret_from_reg(&mut self, reg: Register, byte_off: usize, size: usize) {
+    fn ret_from_reg(&mut self, reg: X64Register, byte_off: usize, size: usize) {
         if is_xmm(reg) {
-            let i = reg - (X64Register::Xmm0 as u32);
+            let i = reg as u32 - X64Register::Xmm0 as u32;
             writeln!(
                 self.func,
                 "memcpy((char*)&__ret + {byte_off}, &box64_state.xmm[{i}].lo, {size});"
@@ -98,17 +95,12 @@ pub fn gen_stub(args: CFunc, func_name: &str) -> Result<String> {
     if status != 0 {
         bail!("abi_plan_gen failed with status {status}");
     }
-    let slice = if plan.args_len == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(plan.args, plan.args_len) }
-    };
+
     let mut b = CCodegenBackend {
         func: String::new(),
         func_name: func_name.to_owned(),
     };
-    lower_call(&plan, slice, &mut b);
-    unsafe { free(plan.args.cast()) };
+    lower_call(&plan, &mut b);
     Ok(b.func)
 }
 
