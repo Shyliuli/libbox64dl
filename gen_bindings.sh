@@ -13,6 +13,7 @@ esac
 
 bindgen src/box64dl_bindgen.h \
     --rust-target 1.82 \
+  --wrap-unsafe-ops \
     --opaque-type '.*_s' \
     --no-layout-tests \
     -o src/box64_bindings.rs \

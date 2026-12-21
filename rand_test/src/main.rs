@@ -416,13 +416,13 @@ fn emit_leaf_cmp(
 fn emit_ctype(out: &mut String, ty: &Ty, var: &str) {
     match ty {
         Ty::Void => writeln!(out, "    CType {var} = {{ .tag = CTYPE_VOID, .len = 0 }};").unwrap(),
-        Ty::Int { bytes, .. } => {
-            writeln!(out, "    CType {var} = {{ .tag = CTYPE_INT, .len = {bytes} }};").unwrap()
+        Ty::Int { bytes, signed } => {
+            writeln!(out, "    CType {var} = {{ .tag = CTYPE_INT, .int_ = {{{bytes}, {}}} }};", u8::from(*signed)).unwrap()
         }
         Ty::Float { bytes } => {
             writeln!(out, "    CType {var} = {{ .tag = CTYPE_FLOAT, .len = {bytes} }};").unwrap()
         }
-        Ty::Ptr => writeln!(out, "    CType {var} = {{ .tag = CTYPE_INT, .len = 8 }};").unwrap(),
+        Ty::Ptr => writeln!(out, "    CType {var} = {{ .tag = CTYPE_INT, .int_ = {{8, 0}} }};").unwrap(),
         Ty::Struct(fields) | Ty::Union(fields) => {
             let tag = if matches!(ty, Ty::Struct(_)) {
                 "CTYPE_STRUCT"
@@ -539,21 +539,9 @@ fn emit_guest_c(cases: &[Case], tt: &TypeTable) -> String {
 }
 
 fn emit_host_c(cases: &[Case], tt: &TypeTable) -> String {
-    let mut s = String::from(
-        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n\
-        enum { CTYPE_INT = 0, CTYPE_FLOAT = 1, CTYPE_VOID = 2, CTYPE_STRUCT = 3, CTYPE_ARRAY = 4, CTYPE_UNION = 5 };\n\
-        typedef struct CType {\n\
-            uint32_t tag;\n\
-            union {\n\
-                uintptr_t len;\n\
-                struct { struct CType *ptr; uintptr_t len; } agg;\n\
-            };\n\
-        } CType;\n\
-        typedef struct { CType *args; uint32_t args_len; CType ret; } CFunc;\n\n\
-        int box64dl_init(void);\n\
-        void *box64dl_dlopen(const char *path, int flags);\n\
-        void *box64dl_sym(void *handle, const char *name);\n\
-        int box64dl_close(void *handle);\n\
+    let mut s = String::from(include_str!("../../tests/test.h"));
+    s.push_str(
+        "\n#include <string.h>\n\n\
         int box64dl_call_runtime(void *func, CFunc args, void *args_val, void *ret_val);\n\
         const char *abi_plan_error(void);\n\n\
         static inline int eq_bytes(const void *a, const void *b, size_t n) {\n\
@@ -570,7 +558,7 @@ fn emit_host_c(cases: &[Case], tt: &TypeTable) -> String {
     for c in cases {
         writeln!(s, "static void run_{}(void *h, int *g_bad_arg) {{", c.id).unwrap();
         writeln!(s, "    fprintf(stderr, \"@{}\\n\", {});", "%d", c.id).unwrap();
-        writeln!(s, "    void *fn = box64dl_sym(h, \"case_{}\");", c.id).unwrap();
+        writeln!(s, "    void *fn = my_dlsym(box64dl_get_thread_emu(), h, \"case_{}\");", c.id).unwrap();
         writeln!(
             s,
             "    if (!fn) {{ printf(\"FAIL {} PLAN -2 sym_null\\n\"); fflush(stdout); return; }}",
@@ -659,14 +647,15 @@ fn emit_host_c(cases: &[Case], tt: &TypeTable) -> String {
 
     writeln!(s, "int main(void) {{").unwrap();
     writeln!(s, "    if (box64dl_init() != 0) {{ fprintf(stderr, \"box64dl_init failed\\n\"); return 2; }}").unwrap();
-    writeln!(s, "    void *h = box64dl_dlopen(\"./libguest.so\", 2);").unwrap();
-    writeln!(s, "    if (!h) {{ fprintf(stderr, \"box64dl_dlopen failed\\n\"); return 3; }}").unwrap();
-    writeln!(s, "    int *g_bad_arg = (int *)box64dl_sym(h, \"g_bad_arg\");").unwrap();
+    writeln!(s, "    void *emu = box64dl_get_thread_emu();").unwrap();
+    writeln!(s, "    void *h = my_dlopen(emu, \"./libguest.so\", BOX64DL_RTLD_NOW);").unwrap();
+    writeln!(s, "    if (!h) {{ fprintf(stderr, \"my_dlopen failed\\n\"); return 3; }}").unwrap();
+    writeln!(s, "    int *g_bad_arg = my_dlsym(emu, h, \"g_bad_arg\");").unwrap();
     writeln!(s, "    if (!g_bad_arg) {{ fprintf(stderr, \"g_bad_arg sym failed\\n\"); return 4; }}").unwrap();
     for c in cases {
         writeln!(s, "    run_{}(h, g_bad_arg);", c.id).unwrap();
     }
-    writeln!(s, "    box64dl_close(h);").unwrap();
+    writeln!(s, "    my_dlclose(emu, h);").unwrap();
     writeln!(s, "    return 0;").unwrap();
     writeln!(s, "}}").unwrap();
     s

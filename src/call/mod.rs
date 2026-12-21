@@ -2,45 +2,8 @@ pub mod ccodegen;
 pub mod emit;
 pub mod exec;
 
-use abi_plan::{Allocation, CallPlan, Loc, Place, Register, X64Register};
-
-fn align_down(x: u64, align: u64) -> u64 {
-    x & !(align - 1)
-}
-
-fn x64_register(reg: Register) -> X64Register {
-    const REGISTERS: [X64Register; 18] = [
-        X64Register::Rax,
-        X64Register::Rcx,
-        X64Register::Rdx,
-        X64Register::Rbx,
-        X64Register::Rsp,
-        X64Register::Rbp,
-        X64Register::Rsi,
-        X64Register::Rdi,
-        X64Register::R8,
-        X64Register::R9,
-        X64Register::Xmm0,
-        X64Register::Xmm1,
-        X64Register::Xmm2,
-        X64Register::Xmm3,
-        X64Register::Xmm4,
-        X64Register::Xmm5,
-        X64Register::Xmm6,
-        X64Register::Xmm7,
-    ];
-
-    match REGISTERS.get(reg as usize) {
-        Some(reg) => *reg,
-        None => unreachable!("invalid x86-64 register: {reg}"),
-    }
-}
-
-fn is_xmm(reg: X64Register) -> bool {
-    reg as u32 >= X64Register::Xmm0 as u32
-}
-
-
+use crate::register::{is_xmm, x64_register};
+use abi_plan::{Allocation, CallPlan, Loc, X64Register};
 
 // 我们将Call抽象为一个解释器
 // 它读取CallPlan，并解析执行一些操作

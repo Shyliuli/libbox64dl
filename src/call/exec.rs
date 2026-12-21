@@ -1,7 +1,8 @@
 use abi_plan::{CallPlan, X64Register};
 use std::ffi::c_void;
 
-use super::{CallBackend, align_down, is_xmm, lower_call};
+use super::{CallBackend, is_xmm, lower_call};
+use crate::align::align_down;
 use crate::X64Func;
 use crate::bindings::{DynaCall, thread_get_emu, x64emu_t};
 use crate::capi::{read_reg, read_xmm, write_reg, write_xmm};

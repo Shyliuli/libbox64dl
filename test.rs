@@ -52,7 +52,7 @@ fn test_dirs(root: &Path) -> Vec<PathBuf> {
 
     for entry in fs::read_dir(root.join("tests")).unwrap() {
         let path = entry.unwrap().path();
-        if path.is_dir() {
+        if path.is_dir() && path.read_dir().unwrap().next().is_some() {
             dirs.push(path);
         }
     }

@@ -260,6 +260,18 @@ impl LoongArch64Asm {
             self.ldx_d(rd, base, tmp);
         }
     }
+
+    /// *(u64*)(base + off) = src（si12 内 1 条 st.d，否则借 tmp 用 stx.d）
+    pub fn st_d_off(&mut self, src: u32, base: u32, off: i64, tmp: u32) {
+        if (-2048..=2047).contains(&off) {
+            self.st_d(src, base, off as i32);
+        } else {
+            assert_ne!(tmp, base);
+            assert_ne!(tmp, src);
+            self.load_u64(tmp, off as u64);
+            self.stx_d(src, base, tmp);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,22 +1,6 @@
 #include <stdint.h>
 #include <test.h>
 
-enum { CTYPE_INT = 0, CTYPE_FLOAT = 1, CTYPE_VOID = 2, CTYPE_STRUCT = 3 };
-typedef struct CType {
-  uint32_t tag;
-  union {
-    uintptr_t len;
-    struct {
-      struct CType *ptr;
-      uintptr_t len;
-    } agg;
-  };
-} CType;
-typedef struct {
-  CType *args;
-  uint32_t args_len;
-  CType ret;
-} CFunc;
 typedef struct {
   float a;
   float b;
@@ -25,23 +9,18 @@ typedef struct {
   long a, b, c;
 } Big;
 
-int box64dl_init(void);
 void *box64dl_dlopen(const char *path, int flags);
-void *box64dl_sym_stub(void *handle, const char *name, CFunc cfunc);
+void *box64dl_dlsym(void *handle, const char *name, CFunc cfunc);
 int box64dl_close(void *handle);
 
-static CType c_int(uintptr_t n) { return (CType){.tag = CTYPE_INT, .len = n}; }
-static CType c_flt(uintptr_t n) {
-  return (CType){.tag = CTYPE_FLOAT, .len = n};
-}
 static CType c_struct(CType *p, uintptr_t n) {
   return (CType){.tag = CTYPE_STRUCT, .agg = {p, n}};
 }
 
 static void *must_stub(void *h, const char *name, CFunc f) {
-  void *p = box64dl_sym_stub(h, name, f);
+  void *p = box64dl_dlsym(h, name, f);
   if (!p)
-    FAIL("box64dl_sym_stub failed for %s\n", name);
+    FAIL("box64dl_dlsym failed for %s\n", name);
   return p;
 }
 

@@ -1,5 +1,10 @@
-mod backend;
+mod align;
+mod call;
+mod code_page;
 mod capi;
+mod jit_abi;
+mod plan;
+mod register;
 pub(crate) mod jitasm;
 mod bridge;
 mod types;
@@ -12,7 +17,8 @@ mod types;
 #[path = "box64_bindings.rs"]
 pub(crate) mod bindings;
 use bindings::*;
-pub use backend::ccodegen::gen_stub;
+pub use call::ccodegen::gen_stub;
+pub use bridge::ccodegen_wrapper::gen_wrapper;
 pub use capi::Xmm;
 pub use types::{NativeFunc, X64Func};
 
@@ -107,6 +113,8 @@ fn global_init() -> i32 {
         LoadLDPath(ctx);
         InitializeEnvFiles();
         InitializeSystemInfo();
+        capi::init_box64_state_offset();
+        bridge::init();
         0
     }
 }

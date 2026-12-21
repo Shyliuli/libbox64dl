@@ -1,12 +1,12 @@
 use abi_plan::{ABI, CFunc, CallPlan, Register, abi_plan_gen};
 use cinline::{c, cinclude, cmod};
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Mutex;
 use crate::bindings::*;
-use crate::backend::ccodegen::gen_stub_with_check;
-use crate::backend::emit::{Stubs, box64dl_try_get_stub};
-use crate::backend::exec::call_plan;
-use crate::{X64Func, init};
+use crate::bridge::{self, Wrapper};
+use crate::call::emit::{Stubs, box64dl_try_get_stub};
+use crate::call::exec::call_plan;
+use crate::{NativeFunc, X64Func, gen_stub, gen_wrapper, init};
 
 pub(crate) struct LibHandle {
     pub(crate) raw: *mut c_void,
@@ -38,28 +38,21 @@ pub struct Xmm {
     pub lo: u64,
     pub hi: u64,
 }
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct Box64State{
-    pub emu: *mut x64emu_t,
-    pub regs: *mut u64,
-    pub xmm: *mut Xmm,
-}
+
 cmod! {
     #include <stddef.h>
-    static inline usize read_tp(void) {
-    return (usize)__builtin_thread_pointer();
-}
     // 使用initial-exec的TLS模型保证它的offset是固定可计算的
     // 否则在热路径我们需要一次额外的函数调用
     __thread __attribute__((tls_model("initial-exec"))) Box64State box64_state;
-    // global
     usize offset_of_box64_state;
+    void init_box64_state_offset(void) {
+        offset_of_box64_state = (usize)&box64_state - (usize)__builtin_thread_pointer();
+    }
+
     void init_box64_state(x64emu_t* emu) {
         box64_state.emu = emu;
         box64_state.regs = (u64*)emu->regs;
         box64_state.xmm = (Xmm*)emu->xmm;
-        offset_of_box64_state =(usize)&box64_state - read_tp();
     }
 
     size_t emu_regs_offset(void) {
@@ -88,6 +81,7 @@ cmod! {
 }
 
 unsafe extern "C" {
+    pub(crate) fn init_box64_state_offset();
     pub(crate) fn init_box64_state(emu: *mut x64emu_t);
     pub(crate) fn emu_regs_offset() -> usize;
     pub(crate) fn emu_xmm_offset() -> usize;
@@ -95,8 +89,7 @@ unsafe extern "C" {
     pub(crate) fn read_reg(emu: *mut x64emu_t, r: Register) -> u64;
     pub(crate) fn write_xmm(emu: *mut x64emu_t, r: Register, x: Xmm);
     pub(crate) fn read_xmm(emu: *mut x64emu_t, r: Register) -> Xmm;
-    pub(crate) fn malloc(size: usize) -> *mut c_void;
-
+    fn malloc(size: usize) -> *mut c_void;
 }
 
 #[unsafe(no_mangle)]
@@ -160,10 +153,35 @@ unsafe extern "C" fn box64dl_close(handle: *mut c_void) -> c_int {
     }
 }
 
-// C代码生成的入口，C风格包装
+fn code_string(code: anyhow::Result<String>) -> *mut c_char {
+    let Ok(code) = code else {
+        return std::ptr::null_mut();
+    };
+    let ptr = unsafe { malloc(code.len() + 1) }.cast::<c_char>();
+    if ptr.is_null() {
+        return ptr;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.cast(), code.len());
+        *ptr.add(code.len()) = 0;
+    }
+    ptr
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn box64dl_gen_stub(args: CFunc, func_name: *const c_char) -> *mut c_char {
-    gen_stub_with_check(args, func_name).unwrap_or(std::ptr::null_mut())
+    if func_name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(name) = unsafe { CStr::from_ptr(func_name) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    code_string(unsafe { gen_stub(args, name) })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn box64dl_gen_wrapper(cfunc: CFunc) -> *mut c_char {
+    code_string(unsafe { gen_wrapper(cfunc) })
 }
 
 // 运行时调用，性能较差
@@ -200,18 +218,24 @@ unsafe extern "C" fn box64dl_call(func: *mut c_void) -> i32 {
     }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn box64dl_callback(func:*mut c_void,cfunc:CFunc) -> *mut c_void {
-    todo!()
+fn register_callback(func: *mut c_void, wrapper: Wrapper) -> c_int {
+    match bridge::register(NativeFunc::from_ptr(func), wrapper) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("box64dl: failed to register callback {func:p}: {err:#}");
+            -1
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn box64dl_gen_bridge(func:*mut c_void,cfunc:CFunc)->wrapper_t{
-    todo!()
+unsafe extern "C" fn box64dl_callback(func: *mut c_void, cfunc: CFunc) -> c_int {
+    register_callback(func, Wrapper::Jit(cfunc))
 }
+
 #[unsafe(no_mangle)]
-unsafe extern "C" fn box64dl_callback_auto(func:*mut c_void,w:wrapper_t){
-    todo!()
+unsafe extern "C" fn box64dl_register_callback(func: *mut c_void, wrapper: wrapper_t) -> c_int {
+    register_callback(func, Wrapper::Compiled(wrapper))
 }
 
 // 下面函数用于代码生成时直接操作状态

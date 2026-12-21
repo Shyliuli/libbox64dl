@@ -2,41 +2,26 @@
 #include <string.h>
 #include <test.h>
 
-// 与 abi_plan.h 布局一致
-enum { CTYPE_INT = 0, CTYPE_FLOAT = 1, CTYPE_VOID = 2 };
-typedef struct CType {
-    uint32_t tag;
-    union {
-        uintptr_t len;
-        struct { struct CType *ptr; uintptr_t len; } agg;
-    };
-} CType;
-typedef struct { CType *args; uint32_t args_len; CType ret; } CFunc;
 typedef struct { uint64_t lo, hi; } Xmm;
 
 enum { REG_RAX = 0, REG_RCX = 1, REG_RDX = 2, REG_RSP = 4, REG_RSI = 6, REG_RDI = 7, REG_R8 = 8, REG_R9 = 9 };
 
-int box64dl_init(void);
-void *box64dl_dlopen(const char *path, int flags);
-void *box64dl_sym(void *handle, const char *name);
-int box64dl_close(void *handle);
 int box64dl_call_runtime(void *func, CFunc args, void *args_val, void *ret_val);
 int box64dl_call(void *func);
 uint64_t *box64dl_get_thread_reg(void);
 Xmm *box64dl_get_thread_reg_xmm(void);
 
-static CType c_int(uintptr_t n) { CType t = { .tag = CTYPE_INT, .len = n }; return t; }
-static CType c_flt(uintptr_t n) { CType t = { .tag = CTYPE_FLOAT, .len = n }; return t; }
 static uint64_t f64_bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 static double bits_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
 
 int main(void) {
     if (box64dl_init() != 0) FAIL("box64dl_init failed\n");
-    void *h = box64dl_dlopen("./libguest.so", BOX64DL_RTLD_NOW);
-    if (!h) FAIL("box64dl_dlopen failed\n");
-    void *fn_add2 = box64dl_sym(h, "add2");
-    void *fn_mix8 = box64dl_sym(h, "mix8");
-    if (!fn_add2 || !fn_mix8) FAIL("box64dl_sym failed\n");
+    void *emu = box64dl_get_thread_emu();
+    void *h = my_dlopen(emu, "./libguest.so", BOX64DL_RTLD_NOW);
+    if (!h) FAIL("my_dlopen failed\n");
+    void *fn_add2 = my_dlsym(emu, h, "add2");
+    void *fn_mix8 = my_dlsym(emu, h, "mix8");
+    if (!fn_add2 || !fn_mix8) FAIL("my_dlsym failed\n");
 
     // 1. box64dl_call_runtime
     CType add2_t[2] = { c_int(8), c_int(8) };
@@ -80,6 +65,6 @@ int main(void) {
     if (bits_f64(xmms[0].lo) != 39.75)
         FAIL("box64dl_call mix8 got %f, want 39.75\n", bits_f64(xmms[0].lo));
 
-    box64dl_close(h);
+    my_dlclose(emu, h);
     return 0;
 }

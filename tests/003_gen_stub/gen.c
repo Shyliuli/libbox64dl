@@ -1,20 +1,7 @@
 #include <stdint.h>
 #include <test.h>
 
-enum { CTYPE_INT = 0, CTYPE_FLOAT = 1, CTYPE_VOID = 2 };
-typedef struct CType {
-    uint32_t tag;
-    union {
-        uintptr_t len;
-        struct { struct CType *ptr; uintptr_t len; } agg;
-    };
-} CType;
-typedef struct { CType *args; uint32_t args_len; CType ret; } CFunc;
-
 char *box64dl_gen_stub(CFunc args, const char *func_name);
-
-static CType c_int(uintptr_t n) { CType t = { .tag = CTYPE_INT, .len = n }; return t; }
-static CType c_flt(uintptr_t n) { CType t = { .tag = CTYPE_FLOAT, .len = n }; return t; }
 
 static void emit(const char *sig, const char *ret_decl, CFunc f, const char *name) {
     char *body = box64dl_gen_stub(f, name);

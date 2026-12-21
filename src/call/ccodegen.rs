@@ -1,10 +1,8 @@
 use abi_plan::{ABI, CFunc, CallPlan, X64Register, abi_plan_gen};
-use anyhow::{Result, bail, ensure};
-use std::ffi::{CStr, c_char};
+use anyhow::{Result, bail};
 use std::fmt::Write;
 
 use super::{CallBackend, is_xmm, lower_call};
-use crate::capi::{malloc};
 
 // 生成函数体，不负责生成函数声明
 // 函数声明我们假设为RetType stub_name(Type0 __arg0,Type1 __arg1,....)
@@ -64,7 +62,7 @@ impl CallBackend for CCodegenBackend {
     fn call(&mut self) {
         writeln!(
             self.func,
-            "box64dl_dynacall(box64_state.emu, (uintptr_t)__{}_sym, 0);",
+            "box64dl_dynacall(box64_state.emu, (usize)__{}_sym, 0);",
             self.func_name
         )
         .expect("writeln error!");
@@ -88,8 +86,9 @@ impl CallBackend for CCodegenBackend {
     }
 }
 
-// 这个是C 代码生成器的入口
-pub fn gen_stub(args: CFunc, func_name: &str) -> Result<String> {
+/// # Safety
+/// 调用期间，`args` 的参数数组和所有嵌套类型指针必须按声明长度有效且可读。
+pub unsafe fn gen_stub(args: CFunc, func_name: &str) -> Result<String> {
     let mut plan: CallPlan = unsafe { std::mem::zeroed() };
     let status = abi_plan_gen(ABI::X86_64Sysv, args, &mut plan);
     if status != 0 {
@@ -102,17 +101,4 @@ pub fn gen_stub(args: CFunc, func_name: &str) -> Result<String> {
     };
     lower_call(&plan, &mut b);
     Ok(b.func)
-}
-
-pub(crate) fn gen_stub_with_check(args: CFunc, func_name: *const c_char) -> Result<*mut c_char> {
-    ensure!(!func_name.is_null(), "func_name is null");
-    let name = unsafe { CStr::from_ptr(func_name) }.to_str()?;
-    let code = gen_stub(args, name)?;
-    let ptr = unsafe { malloc(code.len() + 1) } as *mut c_char;
-    ensure!(!ptr.is_null(), "malloc failed");
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.cast(), code.len());
-        *ptr.add(code.len()) = 0;
-    }
-    Ok(ptr)
 }
